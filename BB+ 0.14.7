@@ -1,0 +1,180 @@
+#include <jni.h>
+#include <android/log.h>
+#include <dlfcn.h>
+#include <unistd.h>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <cstdint>
+#include <cstring>
+
+// === ТВОИ ОФФСЕТЫ ДЛЯ BALDI'S BASICS PLUS v0.14.7 ===
+#define OFF_PM_UPDATE         0x15FD7BC // PlayerMovement.Update()
+#define OFF_PM_STAMINA_UPD    0x15FEC9C // PlayerMovement.StaminaUpdate()
+#define OFF_ITEM_ADD          0x1727710 // ItemManager.AddItem(ItemObject)
+#define OFF_ITEM_REMOVE1      0x2D61A38 // RemoveItem
+#define OFF_ITEM_REMOVE2      0x2D61BE4 // RemoveItems
+#define OFF_ITEM_REMOVE3      0x2D62028 // RemoveItems
+#define OFF_END_GAME          0x15D8608 // CoreGameManager.EndGame
+#define OFF_GET_LIVES         0x15EBE58 // get_Lives
+#define OFF_GET_SPEED         0x15D109C // get_Speed (Baldi)
+
+// Сдвиги полей в PlayerMovement (TypeDefIndex: 3603)
+#define FIELD_PM_PLAYERMGR    0x20
+#define FIELD_PM_CC           0x28
+#define FIELD_PM_WALKSPEED    0x9C
+#define FIELD_PM_RUNSPEED     0xA0
+#define FIELD_PM_STAMINA      0xA4
+#define FIELD_PM_STAMINAMAX   0xB0
+
+// Сдвиги полей в PlayerManager
+#define FIELD_MGR_ITM         0x30
+#define FIELD_MGR_INVINCIBLE  0xB1
+
+// Переключатели меню (управляются из Java-оверлея)
+bool g_GodMode = false;
+bool g_InfStamina = false;
+bool g_InfItems = false;
+bool g_InfLives = false;
+bool g_Noclip = false;
+bool g_SlowBaldi = false;
+bool g_Esp = false;
+float g_SpeedMult = 1.0f;
+int g_PendingSpawnItemId = -1;
+
+uintptr_t g_Il2CppBase = 0;
+void* g_LastItemManager = nullptr;
+
+// Патч 4 байт в памяти ARM64
+void PatchBytes(uintptr_t addr, uint32_t instruction) {
+    uintptr_t page = addr & ~(4095UL);
+    mprotect((void*)page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+    *(uint32_t*)addr = instruction;
+    __builtin___clear_cache((char*)addr, (char*)(addr + 4));
+}
+
+// Оригинальный указатель на PlayerMovement.Update
+void (*orig_PM_Update)(void* instance);
+float baseWalk = -1.0f, baseRun = -1.0f;
+
+void hook_PM_Update(void* instance) {
+    if (instance != nullptr) {
+        uintptr_t pm = (uintptr_t)instance;
+        void* playerMgr = *(void**)(pm + FIELD_PM_PLAYERMGR);
+        if (playerMgr != nullptr) {
+            g_LastItemManager = *(void**)((uintptr_t)playerMgr + FIELD_MGR_ITM);
+            // Бессмертие через встроенное поле invincible (0xB1)
+            *(bool*)((uintptr_t)playerMgr + FIELD_MGR_INVINCIBLE) = g_GodMode;
+        }
+
+        // Скорость 1x - 5x
+        float curWalk = *(float*)(pm + FIELD_PM_WALKSPEED);
+        float curRun  = *(float*)(pm + FIELD_PM_RUNSPEED);
+        if (baseWalk < 0.0f && curWalk > 0.1f) baseWalk = curWalk;
+        if (baseRun  < 0.0f && curRun  > 0.1f) baseRun  = curRun;
+
+        if (baseWalk > 0.0f) *(float*)(pm + FIELD_PM_WALKSPEED) = baseWalk * g_SpeedMult;
+        if (baseRun  > 0.0f) *(float*)(pm + FIELD_PM_RUNSPEED)  = baseRun  * g_SpeedMult;
+
+        // Бесконечная выносливость
+        if (g_InfStamina) {
+            float maxStam = *(float*)(pm + FIELD_PM_STAMINAMAX);
+            *(float*)(pm + FIELD_PM_STAMINA) = (maxStam > 0.0f) ? maxStam : 100.0f;
+        }
+    }
+    orig_PM_Update(instance);
+}
+
+void ApplyLivePatches() {
+    if (!g_Il2CppBase) return;
+    // RET (0xD65F03C0) для отключения EndGame и RemoveItem
+    if (g_GodMode) PatchBytes(g_Il2CppBase + OFF_END_GAME, 0xD65F03C0);
+    if (g_InfItems) {
+        PatchBytes(g_Il2CppBase + OFF_ITEM_REMOVE1, 0xD65F03C0);
+        PatchBytes(g_Il2CppBase + OFF_ITEM_REMOVE2, 0xD65F03C0);
+        PatchBytes(g_Il2CppBase + OFF_ITEM_REMOVE3, 0xD65F03C0);
+    }
+    if (g_InfStamina) {
+        PatchBytes(g_Il2CppBase + OFF_PM_STAMINA_UPD, 0xD65F03C0);
+    }
+}
+
+void* MainThread(void*) {
+    while (!g_Il2CppBase) {
+        FILE* fp = fopen("/proc/self/maps", "r");
+        if (fp) {
+            char line[512];
+            while (fgets(line, sizeof(line), fp)) {
+                if (strstr(line, "libil2cpp.so")) {
+                    g_Il2CppBase = strtoull(line, nullptr, 16);
+                    break;
+                }
+            }
+            fclose(fp);
+        }
+        sleep(1);
+    }
+    while (true) {
+        ApplyLivePatches();
+        usleep(500000);
+    }
+    return nullptr;
+}
+
+// JNI-функции для связи с круглой кнопкой "Mod" на экране
+extern "C" JNIEXPORT void JNICALL
+Java_com_custom_modmenu_MenuService_ToggleFeature(JNIEnv* env, jobject thiz, jint id, jboolean val) {
+    switch (id) {
+        case 1: g_GodMode = val; break;
+        case 2: g_InfStamina = val; break;
+        case 3: g_InfItems = val; break;
+        case 4: g_InfLives = val; break;
+        case 5: g_Noclip = val; break;
+        case 6: g_SlowBaldi = val; break;
+        case 7: g_Esp = val; break;
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_custom_modmenu_MenuService_SetSpeed(JNIEnv* env, jobject thiz, jfloat mult) {
+    g_SpeedMult = mult;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_custom_modmenu_MenuService_SpawnItem(JNIEnv* env, jobject thiz, jint itemId) {
+    g_PendingSpawnItemId = itemId;
+}
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
+    pthread_t pt;
+    pthread_create(&pt, nullptr, MainThread, nullptr);
+    return JNI_VERSION_1_6;
+}
+LOCAL_PATH := $(call my-dir)
+include $(CLEAR_VARS)
+LOCAL_MODULE := BaldiMenu
+LOCAL_SRC_FILES := main.cpp
+LOCAL_LDLIBS := -llog -landroid -lEGL -lGLESv2
+include $(BUILD_SHARED_LIBRARY)
+APP_ABI := arm64-v8a
+APP_PLATFORM := android-24
+APP_STL := c++_static
+APP_OPTIM := release
+name: Build Android Mod Menu
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r25c
+      - name: Build .so
+        run: |
+          $NDK_ROOT/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+      - name: Upload libBaldiMenu.so
+        uses: actions/upload-artifact@v4
+        with:
+          name: libBaldiMenu
+          path: libs/arm64-v8a/libBaldiMenu.so
